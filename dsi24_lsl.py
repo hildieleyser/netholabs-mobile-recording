@@ -19,12 +19,46 @@ Usage:
 """
 
 import argparse
+import glob
+import os
 import signal
 import sys
 import time
 
 # ── Load DSI API from its install directory ─────────────────────────────────
-DSI_API_DIR = r"C:\Users\chris\Desktop\Wearable Sensing\Software\Tools\DSI_API_v1.15.0_07192017"
+# Search order: DSI_API_DIR env var → common install locations → script dir
+def _find_dsi_api() -> str:
+    """Locate the DSI API directory automatically."""
+    # 1. Explicit environment variable
+    env = os.environ.get("DSI_API_DIR")
+    if env and os.path.isfile(os.path.join(env, "DSI.py")):
+        return env
+
+    # 2. Common install locations (any user's Desktop or Program Files)
+    search_patterns = [
+        os.path.join(os.path.expanduser("~"), "Desktop", "Wearable Sensing", "**", "DSI_API*"),
+        os.path.join(os.environ.get("PROGRAMFILES", r"C:\Program Files"), "Wearable Sensing", "**", "DSI_API*"),
+        os.path.join(os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"), "Wearable Sensing", "**", "DSI_API*"),
+    ]
+    for pattern in search_patterns:
+        for match in glob.glob(pattern, recursive=True):
+            if os.path.isdir(match) and os.path.isfile(os.path.join(match, "DSI.py")):
+                return match
+
+    # 3. Same directory as this script
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    if os.path.isfile(os.path.join(script_dir, "DSI.py")):
+        return script_dir
+
+    return ""
+
+DSI_API_DIR = _find_dsi_api()
+if not DSI_API_DIR:
+    print("[DSI24 LSL] ERROR: Cannot find DSI API directory.")
+    print("  → Set the DSI_API_DIR environment variable to the folder containing DSI.py,")
+    print("    or place DSI.py / DSI.h / libDSI-Windows-x86_64.dll next to this script.")
+    sys.exit(1)
+
 sys.path.insert(0, DSI_API_DIR)
 
 try:
@@ -39,10 +73,65 @@ import pylsl
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
-DEFAULT_PORT = "COM3"
 STREAM_NAME  = "DSI24"
 STREAM_TYPE  = "EEG"
 TARGET_HZ    = 300          # DSI-24 native sample rate
+
+
+def _find_dsi_com_port() -> str:
+    """Auto-detect the Bluetooth serial COM port for the DSI-24 headset."""
+    try:
+        import winreg
+        # Bluetooth COM ports are listed under this registry key
+        bt_key = r"SYSTEM\CurrentControlSet\Enum\BTHENUM"
+        ports = []
+        # Scan for Bluetooth serial devices and collect their COM ports
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, bt_key) as key:
+            for i in range(1024):
+                try:
+                    sub = winreg.EnumKey(key, i)
+                except OSError:
+                    break
+                # Look for "Wearable Sensing" or "DSI" in the device description
+                try:
+                    with winreg.OpenKey(key, sub) as dev_key:
+                        for j in range(1024):
+                            try:
+                                sub2 = winreg.EnumKey(dev_key, j)
+                            except OSError:
+                                break
+                            try:
+                                with winreg.OpenKey(dev_key, sub2) as inst_key:
+                                    desc, _ = winreg.QueryValueEx(inst_key, "FriendlyName")
+                                    if "DSI" in desc.upper() or "WEARABLE" in desc.upper():
+                                        # Get the COM port from Device Parameters
+                                        with winreg.OpenKey(inst_key, "Device Parameters") as dp:
+                                            port, _ = winreg.QueryValueEx(dp, "PortName")
+                                            ports.append(port)
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        if ports:
+            return ports[0]
+    except Exception:
+        pass
+
+    # Fallback: scan available COM ports and try to identify the DSI-24
+    try:
+        import serial.tools.list_ports
+        for p in serial.tools.list_ports.comports():
+            desc = (p.description or "").upper()
+            mfr  = (p.manufacturer or "").upper()
+            if any(kw in desc or kw in mfr for kw in ["DSI", "WEARABLE SENSING"]):
+                return p.device
+            # Bluetooth serial ports often show as "Standard Serial over Bluetooth"
+            if "BLUETOOTH" in desc and p.device:
+                return p.device
+    except ImportError:
+        pass
+
+    return ""
 
 # Expected montage for a DSI-24 headset (23 EEG + 1 trigger = 24 channels).
 # Actual labels are read from the headset at runtime.
@@ -108,11 +197,21 @@ def main() -> None:
     global _outlet, _channel_list, _last_report
 
     parser = argparse.ArgumentParser(description="DSI-24 EEG → LSL bridge")
-    parser.add_argument("--port", default=DEFAULT_PORT,
-                        help=f"Bluetooth serial port (default {DEFAULT_PORT})")
+    parser.add_argument("--port", default="",
+                        help="Bluetooth serial port (e.g. COM3). Auto-detected if omitted.")
     parser.add_argument("--ref", default="",
                         help="Reference source name (default: factory linked-ears)")
     args = parser.parse_args()
+
+    # Auto-detect COM port if not specified
+    if not args.port:
+        args.port = _find_dsi_com_port()
+        if not args.port:
+            print("[DSI24 LSL] ERROR: No Bluetooth serial port found.")
+            print("  → Pair the DSI-24 headset in Windows Bluetooth settings,")
+            print("    then either let auto-detection find it or specify --port COMx")
+            sys.exit(1)
+        print(f"[DSI24 LSL] Auto-detected DSI-24 on {args.port}")
 
     # ── Connect to DSI-24 ────────────────────────────────────────────────────
     print(f"[DSI24 LSL] Connecting to DSI-24 on {args.port}...")

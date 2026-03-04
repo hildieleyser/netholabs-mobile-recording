@@ -1,17 +1,40 @@
 @echo off
 setlocal
-set PY=C:\Users\chris\AppData\Local\Programs\Python\Python311\python.exe
-set DIR=C:\Users\chris\LSL_Tools
+
+:: ── Auto-detect Python and script directory ─────────────────────────────────
+:: Use PY env var if set, otherwise find python on PATH
+if defined PY (
+    if exist "%PY%" goto :py_ok
+)
+where python >nul 2>&1
+if %errorlevel%==0 (
+    for /f "delims=" %%i in ('where python') do set "PY=%%i"
+) else (
+    echo ERROR: Python not found. Install Python or set the PY environment variable.
+    pause
+    exit /b 1
+)
+:py_ok
+
+:: Script directory = wherever this .bat file lives
+set "DIR=%~dp0"
+:: Remove trailing backslash
+if "%DIR:~-1%"=="\" set "DIR=%DIR:~0,-1%"
 
 echo ============================================================
 echo   Netholabs Mobile LSL Multi-Device Launcher
 echo ============================================================
 echo.
 
-:: ── 1. DSI-24 EEG headset (Bluetooth COM3) ────────────────────────────────
-echo [1/7] Starting DSI-24 EEG bridge (COM3)...
+:: ── 1. DSI-24 EEG headset (Bluetooth — auto-detect COM port) ─────────────
+echo [1/7] Starting DSI-24 EEG bridge (auto-detect COM port)...
 echo       Make sure DSI-24 is powered on and paired via Bluetooth.
-start "DSI24 LSL" "%PY%" "%DIR%\dsi24_lsl.py"
+echo       (To override, set: DSI_PORT=COMx before running this script)
+if defined DSI_PORT (
+    start "DSI24 LSL" "%PY%" "%DIR%\dsi24_lsl.py" --port %DSI_PORT%
+) else (
+    start "DSI24 LSL" "%PY%" "%DIR%\dsi24_lsl.py"
+)
 timeout /t 5 /nobreak >nul
 echo.
 
